@@ -1223,12 +1223,18 @@ def run(cfg: config.ViaduckConfig) -> None:
             # Flush triggers keep being evaluated through the sleep, so a
             # slice that finishes mid-sleep is followed by the next one
             # within a tick and not at the end of the next cycle's read.
-            _interruptible_sleep(
-                cfg.poll.interval_seconds,
-                lambda: shutdown,
-                tick=_FLUSH_TICK_SECONDS,
-                on_tick=delivery.maybe_flush,
-            )
+            try:
+                _interruptible_sleep(
+                    cfg.poll.interval_seconds,
+                    lambda: shutdown,
+                    tick=_FLUSH_TICK_SECONDS,
+                    on_tick=delivery.maybe_flush,
+                )
+            except Exception:
+                # Same exit as a failure inside the cycle: leave the loop
+                # through the drain below, never straight out of run().
+                log.exception("Fatal error evaluating flush triggers between poll cycles")
+                break
 
     # Graceful shutdown: flush everything buffered (the spec's
     # shutdown-trigger FlushStart), wait for workers, then close.

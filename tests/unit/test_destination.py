@@ -1106,19 +1106,42 @@ def test_evict_older_than_sweeps_aged_only(pool):
     cats["young"].close.assert_not_called()
 
 
-def test_evict_older_than_skips_pinned(pool):
-    """An in-flight flush (pinned) is skipped by the sweep — the sweep only
-    takes entries that can close immediately; the pinned entry's close is
-    left to its normal LRU/error path. Routine sweeps must not manufacture
-    zombie churn."""
+def test_evict_older_than_recycles_pinned_entry_at_release(pool):
+    """An aged entry with a flush in flight (pinned) is left open for that
+    flush and recycled when it releases. A destination that writes
+    back-to-back is pinned at nearly every sweep; skipping it would leave
+    its connection open for as long as its backlog lasts."""
     cat = MagicMock()
     with patch.object(pool, "_create", return_value=(cat, MagicMock(), None)):
         pool.get("busy")  # pinned
         pool._created["busy"] -= 400
 
-    assert pool.evict_older_than(300) == 0  # skipped, not evicted
+    assert pool.evict_older_than(300) == 1  # marked, counted toward the budget
+    cat.close.assert_not_called()  # the flush keeps its connection
+    assert pool.size == 1
+    assert pool.evict_older_than(300) == 0  # already marked: not counted again
+
     pool.release("busy")
-    cat.close.assert_not_called()  # still pooled
+    cat.close.assert_called_once()
+    assert pool.size == 0
+
+
+def test_evict_older_than_mark_does_not_outlive_the_marked_connection(pool):
+    """An error-path evict() of a marked entry clears the mark, so the
+    connection created afterwards is not closed at its first release."""
+    old, new = MagicMock(), MagicMock()
+    with patch.object(pool, "_create", side_effect=[(old, MagicMock(), None), (new, MagicMock(), None)]):
+        pool.get("busy")
+        pool._created["busy"] -= 400
+        assert pool.evict_older_than(300) == 1
+        pool.evict("busy")  # flush failed: force-evict while pinned
+        pool.release("busy")
+        old.close.assert_called_once()
+
+        pool.get("busy")
+        pool.release("busy")
+    new.close.assert_not_called()
+    assert pool.size == 1
 
 
 def test_evict_older_than_budget_caps_herd():
@@ -1144,7 +1167,8 @@ def test_evict_older_than_budget_caps_herd():
 
 
 def test_evict_older_than_returns_actual_evictions(pool):
-    """Return value counts performed evictions, not aged candidates (pinned excluded)."""
+    """Return value counts entries closed now plus pinned entries marked for
+    recycling at release: each leads to one reconnect."""
     with patch.object(pool, "_create", return_value=(MagicMock(), MagicMock(), None)):
         pool.get("pinned")
         pool.get("free")
@@ -1152,8 +1176,11 @@ def test_evict_older_than_returns_actual_evictions(pool):
         pool._created["pinned"] -= 400
         pool._created["free"] -= 400
 
-    # pinned stays (defers); free evicts.
-    assert pool.evict_older_than(300, budget=5) == 1
+    # pinned is marked (closes at release); free closes now.
+    assert pool.evict_older_than(300, budget=5) == 2
+    assert pool.size == 1
+    pool.release("pinned")
+    assert pool.size == 0
 
 
 # ----------------------------------------------------------------------

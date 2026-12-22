@@ -65,6 +65,7 @@ class DestinationPool:
         self._pins: dict[str, int] = {}
         self._creating: set[str] = set()  # reserved slots; created outside the lock
         self._zombies: dict[str, list[Catalog]] = {}  # evicted-while-pinned, closed on release
+        self._retire_on_release: set[str] = set()  # aged while pinned; recycled at the final release
         self._source_schema: Schema | None = None
         # Per-destination projection plan. Populated in _create() when the
         # destination has schema_projection_enabled=True. Callers read via
@@ -169,7 +170,9 @@ class DestinationPool:
             return catalog, table
 
     def release(self, destination_id: str) -> None:
-        """Unpin after use; closes any connection evicted while pinned."""
+        """Unpin after use; closes any connection evicted while pinned, and
+        recycles one the age sweep found past its age while pinned."""
+        retire = False
         with self._lock:
             count = self._pins.get(destination_id, 0)
             if count <= 1:
@@ -182,6 +185,13 @@ class DestinationPool:
                         cat.close()
                     except Exception:
                         log.warning("Error closing deferred connection for %s", destination_id)
+                retire = destination_id in self._retire_on_release
+                self._retire_on_release.discard(destination_id)
+        if retire:
+            # Unpinned now, so evict() closes it (outside the lock). If a
+            # new flush pinned it in between, evict() defers to that
+            # flush's release.
+            self.evict(destination_id)
 
     def evict_older_than(self, max_age: float, *, budget: int = 2) -> int:
         """Age-based sweep (memory.dest_conn_max_age_seconds): force-evict
@@ -195,9 +205,18 @@ class DestinationPool:
         the same flush window and trip flush deadlines — the degraded
         regime this patch exists to avoid, self-inflicted every max_age.
         Per-entry jitter (0.9-1.1x) decorrelates creation-time lockstep
-        after any mass-restart event. Pin/zombie discipline follows
-        evict(): an in-flight flush defers its close to release. Returns
-        the number of evictions actually performed.
+        after any mass-restart event.
+
+        An aged entry that is pinned (a flush is using it) is not closed
+        here: it is marked and recycled when that flush releases it. A
+        destination that writes back-to-back is pinned at nearly every
+        sweep, so skipping pinned entries would leave its connection open
+        for as long as its backlog lasts, which is when the accumulation
+        this sweep exists to free grows fastest. The flush in progress
+        keeps its connection throughout; no second one is opened under it.
+
+        Returns the number of entries closed or marked by this call; both
+        count toward the budget, since each leads to one reconnect.
         """
         if max_age <= 0 or budget <= 0:
             return 0
@@ -206,8 +225,7 @@ class DestinationPool:
             aged = [
                 d
                 for d in self._pool
-                if self._created.get(d, time.monotonic()) < cutoff
-                and self._pins.get(d, 0) == 0  # pinned entries wait for release; no zombie spam
+                if self._created.get(d, time.monotonic()) < cutoff and d not in self._retire_on_release
             ]
         # LRU order: self._pool iterates oldest-first after move_to_end
         # discipline in get(); the oldest unpinned aged entries are the
@@ -216,7 +234,14 @@ class DestinationPool:
         for dest_id in aged:
             if evicted >= budget:
                 break
-            self.evict(dest_id)
+            with self._lock:
+                if dest_id not in self._pool:
+                    continue
+                pinned = self._pins.get(dest_id, 0) > 0
+                if pinned:
+                    self._retire_on_release.add(dest_id)
+            if not pinned:
+                self.evict(dest_id)
             evicted += 1
         return evicted
 
@@ -231,6 +256,7 @@ class DestinationPool:
                 return
             self._created.pop(destination_id, None)
             self._projections.pop(destination_id, None)
+            self._retire_on_release.discard(destination_id)
             cat, _ = entry
             if self._pins.get(destination_id, 0) > 0:
                 self._zombies.setdefault(destination_id, []).append(cat)
@@ -268,6 +294,7 @@ class DestinationPool:
                     except Exception:
                         log.warning("Error closing deferred connection for %s", dest_id)
             self._zombies.clear()
+            self._retire_on_release.clear()
             self._pins.clear()
             metrics.pool_open_connections.set(0)
 

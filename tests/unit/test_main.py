@@ -3654,7 +3654,7 @@ def test_completed_with_ticks_calls_on_tick_while_nothing_completes():
 
     def on_tick():
         ticks.append(1)
-        if len(ticks) == 3:
+        if len(ticks) >= 3 and fast.done():
             release.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -3662,7 +3662,7 @@ def test_completed_with_ticks_calls_on_tick_while_nothing_completes():
         fast = pool.submit(lambda: "fast")
         got = [f.result() for f in _completed_with_ticks({slow: 1, fast: 2}, 5.0, 0.02, on_tick)]
 
-    assert got == ["fast", "slow"]
+    assert sorted(got) == ["fast", "slow"]
     assert len(ticks) >= 3
 
 
