@@ -54,7 +54,10 @@ Viaduck
     3. If key_columns: table_changes() → Phase 1 → route → buffer
        Else: table_insertions() → route → buffer
     4. Evaluate flush triggers (interval/target/memory/sliced/shutdown), gated
-       by the per-destination flush circuit breaker
+       by the per-destination flush circuit breaker. Also evaluated about
+       once a second while the poll thread waits on reads or sleeps between
+       cycles (`_FLUSH_TICK_SECONDS`): the poll thread is the only submitter,
+       so without this a backlogged destination idles between slices
   flush workers (delivery.workers threads, flush cadence):
     5. Phase 2 (conflict resolution) on the concatenated buffer
     6. Phase 3 (Winner(k) dedup, delete+upsert in one txn)

@@ -555,7 +555,10 @@ class DeliveryManager:
         """Evaluate flush triggers and submit eligible flushes (FlushStart).
 
         Returns the number of flushes submitted. Called from the poll
-        thread once per cycle, and from drain() at shutdown.
+        thread only: as each read unit is applied, at the end of a cycle,
+        and about once a second while it waits on reads or sleeps between
+        cycles (main._FLUSH_TICK_SECONDS), so a destination's next slice
+        follows its previous flush closely. Also from drain() at shutdown.
         """
         now = time.monotonic()
         submitted = 0
