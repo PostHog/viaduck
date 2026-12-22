@@ -51,6 +51,8 @@ poll thread (every interval_seconds):
     split by routing field                       → Arrow routing
     buffer per destination                       → advance in-memory position
   evaluate flush triggers                        → submit eligible flushes to workers
+  (also about once a second while the poll thread waits on reads or sleeps,
+   so a destination's next slice follows its previous flush closely)
 
 flush worker (per destination, concurrent):
   resolve conflicts                              → cancel insert+delete pairs across buffered reads

@@ -61,6 +61,7 @@ def _make_cfg(dest_ids_and_rvs: list[tuple[str, str]]):
     cfg.poll.read_unit_max_bytes = 256 * 1024 * 1024
     cfg.poll.read_unit_max_span = 10_000
     cfg.poll.read_workers = 4
+    cfg.poll.read_unit_timeout_seconds = 300.0
 
     def by_id(dest_id):
         for d in dests:
@@ -3634,3 +3635,140 @@ def test_poll_cycle_pool_failure_contained():
     # The failing cluster is skipped; the healthy one applied.
     assert {c.args[0] for c in delivery.buffer.call_args_list} == {"dest-b"}
     delivery.maybe_flush.assert_called()
+
+
+# --- flush triggers are evaluated while the poll thread waits ---------------
+
+
+def test_completed_with_ticks_calls_on_tick_while_nothing_completes():
+    """A destination's next slice can only be submitted by the poll thread.
+    While it waits on a slow read it must keep evaluating flush triggers,
+    or a destination with rows buffered idles until the read returns."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from viaduck.main import _completed_with_ticks
+
+    release = threading.Event()
+    ticks = []
+
+    def on_tick():
+        ticks.append(1)
+        if len(ticks) >= 3 and fast.done():
+            release.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(lambda: release.wait(5) and "slow")
+        fast = pool.submit(lambda: "fast")
+        got = [f.result() for f in _completed_with_ticks({slow: 1, fast: 2}, 5.0, 0.02, on_tick)]
+
+    assert sorted(got) == ["fast", "slow"]
+    assert len(ticks) >= 3
+
+
+def test_completed_with_ticks_raises_timeout_with_futures_outstanding():
+    """Same contract as as_completed: the overall barrier budget expiring
+    raises TimeoutError, which the poll cycle counts and contains."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from viaduck.main import _completed_with_ticks
+
+    release = threading.Event()
+    ticks = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stuck = pool.submit(release.wait, 5)
+        try:
+            with pytest.raises(TimeoutError):
+                list(_completed_with_ticks({stuck: 1}, 0.1, 0.02, lambda: ticks.append(1)))
+        finally:
+            release.set()
+    assert ticks
+
+
+def test_interruptible_sleep_runs_on_tick_each_tick_and_stops_early():
+    from viaduck.main import _interruptible_sleep
+
+    ticks = []
+    with patch("viaduck.main.time.sleep") as sleep:
+        _interruptible_sleep(3.0, lambda: False, tick=1.0, on_tick=lambda: ticks.append(1))
+    assert sleep.call_count == 3
+    assert len(ticks) == 3
+
+    ticks.clear()
+    with patch("viaduck.main.time.sleep"):
+        _interruptible_sleep(3.0, lambda: len(ticks) >= 1, tick=1.0, on_tick=lambda: ticks.append(1))
+    assert len(ticks) == 1
+
+
+def test_poll_cycle_evaluates_flush_triggers_while_a_read_is_outstanding():
+    """The regression this guards: with a slow read unit outstanding, the
+    poll cycle used to call maybe_flush only when the unit completed, so a
+    destination whose flush finished mid-read idled until the read returned."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    release = threading.Event()
+    calls_while_reading = []
+
+    delivery = _make_delivery({"dest-a": 5})
+
+    def maybe_flush(**_kw):
+        if not release.is_set():
+            calls_while_reading.append(1)
+            if len(calls_while_reading) >= 2:
+                release.set()
+        return 0
+
+    delivery.maybe_flush.side_effect = maybe_flush
+    router = MagicMock()
+    cfg = _make_cfg([("dest-a", "a")])
+    router.build_filter_expr.return_value = None
+    arrow_data = pa.table({"company": ["a"], "value": [1]})
+    router.split_and_count.return_value = ({"a": arrow_data}, 0)
+
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    released_by_flush_calls = []
+
+    def slow_read():
+        # Returns only once maybe_flush has been called twice. Bounded so a
+        # regression fails the assertion below and does not hang the suite.
+        released_by_flush_calls.append(release.wait(3))
+        return arrow_data, 10
+
+    class SlowPool:
+        def submit(self, fn, **kwargs):
+            return executor.submit(slow_read)
+
+    feed = _feed_mock(None)
+    feed.plan_unit.side_effect = [10]
+
+    try:
+        with (
+            patch("viaduck.main._FLUSH_TICK_SECONDS", 0.02),
+            patch("viaduck.main.source.snapshot_bounds", return_value=(1, 10)),
+        ):
+            _poll_cycle(
+                MagicMock(),
+                delivery,
+                MagicMock(),
+                router,
+                cfg,
+                ["dest-a"],
+                {"a": "dest-a"},
+                key_columns=[],
+                mode="append_only",
+                source_columns=None,
+                feed_reader=feed,
+                read_pool=SlowPool(),
+            )
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    # Without the tick, maybe_flush is first called after the read returns,
+    # so the read can only end by timing out.
+    assert released_by_flush_calls == [True]
+    assert len(calls_while_reading) >= 2
+    assert {c.args[0] for c in delivery.buffer.call_args_list} == {"dest-a"}

@@ -191,12 +191,15 @@ def _start_progress_heartbeat(
     return stop
 
 
-def _interruptible_sleep(total_seconds: float, should_stop, tick: float = 1.0) -> None:
+def _interruptible_sleep(total_seconds: float, should_stop, tick: float = 1.0, on_tick=None) -> None:
     """Sleep for `total_seconds` but check `should_stop()` every `tick` seconds.
 
     Returns early as soon as `should_stop()` is truthy. Used so SIGTERM during
     a long poll interval is honored within ~1s rather than waiting for the
     full interval.
+
+    `on_tick`, when given, runs on the calling thread after each tick. The
+    poll loop passes the flush submitter: see `_FLUSH_TICK_SECONDS`.
     """
     if total_seconds <= 0:
         return
@@ -207,6 +210,44 @@ def _interruptible_sleep(total_seconds: float, should_stop, tick: float = 1.0) -
         chunk = min(tick, total_seconds - elapsed)
         time.sleep(chunk)
         elapsed += chunk
+        if on_tick is not None:
+            on_tick()
+
+
+# The poll thread is the only flush submitter (delivery.py threading
+# discipline), and a destination's next slice can only be submitted once its
+# previous flush has finished. If the poll thread evaluates flush triggers only
+# when a read unit completes or a cycle ends, a destination with rows buffered
+# waits out the rest of the read and the poll sleep after each flush: measured
+# on prod-us 2026-12-22, the two backlogged destinations were writing 42% and
+# 51% of the time, with a median 17-21s idle between flushes, while one of
+# them expired unread at the source retention edge. So the poll thread also
+# evaluates triggers at this cadence wherever it would otherwise block: the
+# read barrier and the between-cycle sleep.
+_FLUSH_TICK_SECONDS = 1.0
+
+
+def _completed_with_ticks(futures, timeout: float, tick: float, on_tick):
+    """Yield futures as they complete, like `as_completed(futures, timeout)`,
+    calling `on_tick()` on the calling thread whenever `tick` seconds pass
+    with nothing completing.
+
+    Raises the builtin TimeoutError once `timeout` has elapsed with futures
+    still outstanding, as `as_completed` does.
+    """
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    deadline = time.monotonic() + timeout
+    pending = set(futures)
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{len(pending)} (of {len(futures)}) futures unfinished")
+        done, pending = wait(pending, timeout=min(tick, remaining), return_when=FIRST_COMPLETED)
+        if not done:
+            on_tick()
+            continue
+        yield from done
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -1179,7 +1220,21 @@ def run(cfg: config.ViaduckConfig) -> None:
             # waiting up to `interval_seconds`. With long poll intervals (e.g.
             # 300s) and k8s `terminationGracePeriodSeconds` (default 30s), an
             # uninterruptible sleep would let kubelet SIGKILL mid-poll.
-            _interruptible_sleep(cfg.poll.interval_seconds, lambda: shutdown)
+            # Flush triggers keep being evaluated through the sleep, so a
+            # slice that finishes mid-sleep is followed by the next one
+            # within a tick and not at the end of the next cycle's read.
+            try:
+                _interruptible_sleep(
+                    cfg.poll.interval_seconds,
+                    lambda: shutdown,
+                    tick=_FLUSH_TICK_SECONDS,
+                    on_tick=delivery.maybe_flush,
+                )
+            except Exception:
+                # Same exit as a failure inside the cycle: leave the loop
+                # through the drain below, never straight out of run().
+                log.exception("Fatal error evaluating flush triggers between poll cycles")
+                break
 
     # Graceful shutdown: flush everything buffered (the spec's
     # shutdown-trigger FlushStart), wait for workers, then close.
@@ -1877,7 +1932,7 @@ def _poll_cycle(
                 futures[future] = (lo, hi, readable)
             metrics.read_pool_inflight.set(len(futures))
             # Barrier per cycle: read results are applied HERE on the poll
-            # thread as each unit COMPLETES (as_completed — a slow lagging
+            # thread as each unit COMPLETES (completion order — a slow lagging
             # unit never head-of-line-blocks a completed head cluster's
             # apply + flush). The heartbeat keeps the liveness budget fed
             # while the poll thread waits on pool I/O.
@@ -1892,17 +1947,17 @@ def _poll_cycle(
             # every time it fired).
             remaining_units = len(futures)
             try:
-                # Completion order under a real pool (as_completed);
+                # Completion order under a real pool;
                 # dispatch order on the inline (test) path.
                 if read_pool is not None:
-                    from concurrent.futures import as_completed
-
                     # Overall barrier budget: per-unit timeout x unit count —
                     # a wedged S3 GET must fail contained, never hang the
                     # poll thread behind a heartbeat-green liveness probe
                     # for hours (review O2).
                     barrier_timeout = cfg.poll.read_unit_timeout_seconds * max(1, len(futures))
-                    pending = as_completed(futures, timeout=barrier_timeout)
+                    # Evaluate flush triggers while waiting on reads: see
+                    # _FLUSH_TICK_SECONDS.
+                    pending = _completed_with_ticks(futures, barrier_timeout, _FLUSH_TICK_SECONDS, delivery.maybe_flush)
                 else:
                     pending = list(futures)
                 for future in pending:
@@ -1911,7 +1966,7 @@ def _poll_cycle(
                     # containment's successor): a read/route/apply failure
                     # skips THIS cluster this cycle — nothing fleet-wide.
                     # Source-connection death still exits via snapshot_bounds
-                    # at the top of the cycle. The as_completed iterator's
+                    # at the top of the cycle. The completion iterator's
                     # own TimeoutError (overall barrier budget) propagates out
                     # of the loop into the except below.
                     lo, unit_hi, members = futures[future]
