@@ -230,8 +230,127 @@ def apply_extension_settings_verified(conn, settings: dict[str, str], *, context
             )
 
 
-def safe_catalog(name: str, uri: str, *, data_path: str, properties: dict[str, str]) -> Catalog:
+# httpfs's connection-wide S3 settings -> the CREATE SECRET parameter each one
+# becomes on a destination. As settings they stay readable in plaintext through
+# current_setting() / duckdb_settings() even on a locked connection.
+_S3_SECRET_PARAMS = {
+    "s3_access_key_id": "KEY_ID",
+    "s3_secret_access_key": "SECRET",
+    "s3_session_token": "SESSION_TOKEN",
+    "s3_region": "REGION",
+    "s3_endpoint": "ENDPOINT",
+    "s3_url_style": "URL_STYLE",
+    "s3_use_ssl": "USE_SSL",
+    "s3_url_compatibility_mode": "URL_COMPATIBILITY_MODE",
+    "s3_requester_pays": "REQUESTER_PAYS",
+    "s3_kms_key_id": "KMS_KEY_ID",
+}
+_S3_SCHEMES = ("s3", "s3a", "s3n")
+
+# Order matters: lock_configuration must come last, and allowed_directories
+# cannot change once enable_external_access is off (so it goes in between).
+_LOCKDOWN_BEFORE_DIRECTORIES = {
+    "allow_unredacted_secrets": False,
+    "allow_community_extensions": False,
+    "autoinstall_known_extensions": False,
+    "autoload_known_extensions": False,
+}
+_LOCKDOWN_AFTER_DIRECTORIES = {
+    "enable_external_access": False,
+    "lock_configuration": True,
+}
+
+
+def _data_root(data_path: str) -> str:
+    """data_path with exactly one trailing slash, so it is safe to use as a
+    prefix (`s3://b/tenant` would also match `s3://b/tenant2`)."""
+    scheme, sep, rest = data_path.partition("://")
+    if sep and scheme not in _S3_SCHEMES:
+        raise ValueError(
+            f"unsupported destination data_path scheme {scheme!r}: only S3 and local paths can be locked down"
+        )
+    if not (rest if sep else data_path).strip("/"):
+        raise ValueError(f"destination data_path {data_path!r} has no directory to confine access to")
+    return data_path.rstrip("/") + "/"
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _move_s3_auth_to_secret(conn, root: str, s3_props: dict[str, str], *, context: str) -> None:
+    """Replace connection-wide S3 settings with a secret scoped to `root`.
+
+    Starts from the effective settings, not just the configured properties:
+    httpfs copies AWS_* environment variables into them when it loads, so
+    they can hold credentials nobody configured, and may be the only ones.
+    """
+    if "://" in root:
+        # INSTALL is a no-op when already present (the image pre-installs it).
+        conn.execute("INSTALL httpfs")
+        conn.execute("LOAD httpfs")
+    names = ", ".join(_sql_str(k) for k in _S3_SECRET_PARAMS)
+    current = dict(conn.execute(f"SELECT name, value FROM duckdb_settings() WHERE name IN ({names})").fetchall())
+    if "://" in root:
+        effective = {**current, **s3_props}
+        params = ["TYPE S3", f"SCOPE {_sql_str(root)}"]
+        params += [f"{_S3_SECRET_PARAMS[k]} {_sql_str(str(v))}" for k, v in effective.items() if v]
+        sql = f"CREATE SECRET viaduck_destination ({', '.join(params)})"
+        try:
+            conn.execute(sql)
+        except Exception as exc:
+            # DuckDB errors quote the statement, credentials included.
+            raise RuntimeError(f"{context}: CREATE SECRET failed ({type(exc).__name__}); message withheld") from None
+    for key in current:
+        conn.execute(f"RESET {key}")
+
+
+def _lock_down(conn, data_path: str, s3_props: dict[str, str], *, context: str) -> None:
+    """Confine a destination connection to its own data path, permanently.
+
+    The attached catalog is tenant-controlled and DuckLake executes SQL out of
+    it, so anything this connection can do, the tenant may be able to do.
+    Must run after ATTACH and after every other SET: nothing can be attached
+    from outside `data_path`, loaded, or configured afterwards.
+
+    Do NOT add `disabled_filesystems = 'LocalFileSystem'`: it breaks spilling
+    to disk. DuckDB keeps temp_directory reachable on its own.
+
+    DuckDB 1.5.5 has no switch for in-memory CREATE SECRET, ATTACH ':memory:'
+    or postgres_scan() with an arbitrary conninfo, so those still work (pinned
+    by the test_known_gap_* tests). Containing them needs network policy.
+    """
+    root = _data_root(data_path)
+    if "://" not in root:
+        # Once locked, DuckLake can create directories under root, not root itself.
+        os.makedirs(root, exist_ok=True)
+    _move_s3_auth_to_secret(conn, root, s3_props, context=context)
+    for key, value in _LOCKDOWN_BEFORE_DIRECTORIES.items():
+        conn.execute(f"SET {key} = {str(value).lower()}")
+    conn.execute(f"SET allowed_directories = [{_sql_str(root)}]")
+    for key, value in _LOCKDOWN_AFTER_DIRECTORIES.items():
+        conn.execute(f"SET {key} = {str(value).lower()}")
+
+    # Read it back. A SET that silently lands in another setting's slot has
+    # happened here before (see _EXTENSION_SETTING_PREFIX), and a lockdown
+    # that did not take must not go unnoticed.
+    expected = {**_LOCKDOWN_BEFORE_DIRECTORIES, **_LOCKDOWN_AFTER_DIRECTORIES}
+    row = conn.execute("SELECT " + ", ".join(f"current_setting('{k}')" for k in expected)).fetchone()
+    wrong = [k for k, actual in zip(expected, row, strict=True) if actual is not expected[k]]
+    exposed = conn.execute(
+        "SELECT name FROM duckdb_settings() WHERE value <> '' "
+        "AND name IN ('s3_access_key_id', 's3_secret_access_key', 's3_session_token')"
+    ).fetchall()
+    if wrong or exposed:
+        raise RuntimeError(f"{context}: destination lockdown did not take effect: {wrong + [r[0] for r in exposed]}")
+
+
+def safe_catalog(name: str, uri: str, *, data_path: str, properties: dict[str, str], lockdown: bool = False) -> Catalog:
     """Build a pyducklake Catalog with extension settings applied safely.
+
+    `lockdown=True` is for destinations, whose catalogs are tenant-controlled:
+    see _lock_down. The source catalog is ours and its data files may live
+    outside data_path, so it stays unlocked.
 
     pyducklake applies `properties` as bare SETs before ATTACH; extension-
     owned keys are stripped from that loop and applied post-attach with
@@ -251,6 +370,12 @@ def safe_catalog(name: str, uri: str, *, data_path: str, properties: dict[str, s
     from pyducklake import Catalog
 
     safe_props, ext_settings = split_extension_settings(properties)
+    s3_props: dict[str, str] = {}
+    if lockdown:
+        # Keep S3 credentials out of the connection until they can go straight
+        # into the secret (setting names are case-insensitive).
+        s3_props = {k.lower(): v for k, v in safe_props.items() if k.lower() in _S3_SECRET_PARAMS}
+        safe_props = {k: v for k, v in safe_props.items() if k.lower() not in _S3_SECRET_PARAMS}
     # Concurrent Catalog() on two processes racing CREATE TABLE on a shared
     # destination catalog: the loser sees PG17 DuplicateObject/DuplicateTable
     # (pg_type composite insert) even with the pyducklake CREATE TABLE inline
@@ -271,6 +396,8 @@ def safe_catalog(name: str, uri: str, *, data_path: str, properties: dict[str, s
         assert catalog is not None  # loop-exhausts with raise; static helper for typing
     try:
         apply_extension_settings_verified(catalog.connection, ext_settings, context=name)
+        if lockdown:
+            _lock_down(catalog.connection, data_path, s3_props, context=name)
     except Exception:
         catalog.close()
         raise
@@ -296,6 +423,9 @@ def open_read_connection(props: dict[str, str], name: str = "read"):
     Extension-owned (ducklake_*) settings are dropped: nothing here
     attaches a ducklake catalog, and on a mismatched engine/extension pair
     those SETs are the registry-aliasing poison (viaduck#71/#73/#74).
+
+    Not locked down like destinations: it only reads parquet paths from our
+    own source catalog, and never sees a tenant-controlled one.
     """
     import duckdb
 

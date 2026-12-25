@@ -684,6 +684,37 @@ def _boot_mocks(d: SingleDestinationViaduck, cursor_row=(100, 16), head=900, win
 
 
 class TestBoot:
+    @pytest.fixture(autouse=True)
+    def _guard(self):
+        """The catalogs are mocks; test_catalog_guard.py covers validation."""
+        with patch.object(sd, "validate_destination_catalog") as guard:
+            yield guard
+
+    def test_destination_is_validated_then_attached_locked(self, _guard):
+        cfg = _cfg()
+        d = SingleDestinationViaduck(cfg)
+        src_table, cursor_pg, catalog_pg, catalog = _boot_mocks(d)
+
+        def attach(name, uri, **kwargs):
+            # The source attaches first and unlocked; the destination only
+            # after its catalog passed validation.
+            assert kwargs.get("lockdown", False) is (name == cfg.dest_catalog)
+            assert _guard.called is (name == cfg.dest_catalog)
+            return catalog
+
+        with (
+            patch.object(sd.source, "safe_catalog", side_effect=attach) as safe_catalog,
+            patch.object(sd.source, "load_table", return_value=src_table),
+            patch.object(sd.feed, "FeedReader") as fr_cls,
+            patch.object(sd.psycopg, "connect", return_value=cursor_pg),
+        ):
+            fr_cls.return_value._meta_schema = "lake_meta"
+            fr_cls.return_value._pg.return_value = catalog_pg
+            d.boot()
+
+        assert safe_catalog.call_count == 2
+        _guard.assert_called_once_with(cfg.dest_pg_uri, cfg.dest_table)
+
     def test_boot_wiring_and_conninfo_translation(self):
         """The F2 pin at this layer: ATTACH-format secret in, libpq conninfo
         to psycopg — or first boot crashes."""

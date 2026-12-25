@@ -10,6 +10,7 @@ from collections import OrderedDict
 from typing import TYPE_CHECKING
 
 from viaduck import metrics, schema_projection
+from viaduck.catalog_guard import UntrustedCatalogError, validate_destination_catalog
 from viaduck.scrub import scrub_credentials
 from viaduck.source import safe_catalog, with_connection_defaults
 
@@ -431,6 +432,7 @@ class DestinationPool:
             # can rmtree the one it did create (this path is per-retry-hot
             # during connect storms — bad endpoint, reshard fence).
             uri = self._resolve_uri(dest_cfg)
+            validate_destination_catalog(uri, dest_cfg.table)
             props = with_connection_defaults(dest_cfg.resolved_properties(), name=dest_cfg.name)
             # safe_catalog, not Catalog: extension settings applied post-
             # attach with verification (viaduck#71 fork-wheel registry
@@ -440,6 +442,7 @@ class DestinationPool:
                 uri,
                 data_path=dest_cfg.data_path,
                 properties=props,
+                lockdown=True,
             )
             # Discovered tenants land in per-team schemas that don't
             # pre-exist the way `posthog` does (e.g. `evilco.events` for a
@@ -479,6 +482,10 @@ class DestinationPool:
                 "Connected to destination %s (catalog=%s, table=%s)", destination_id, dest_cfg.name, dest_cfg.table
             )
             return catalog, table, plan
+        except UntrustedCatalogError:
+            # Raised before anything was opened, so nothing to clean up. Keep
+            # the type: apply._write_with_retry fails fast on it.
+            raise
         except Exception as e:
             if catalog is not None:
                 try:
