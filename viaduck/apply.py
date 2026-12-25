@@ -20,6 +20,7 @@ import pyarrow.compute as pc
 
 from viaduck import metrics
 from viaduck.arrowutil import row_indices
+from viaduck.catalog_guard import UntrustedCatalogError
 from viaduck.router import RoutingError
 from viaduck.schema_projection import SchemaProjectionError
 from viaduck.source import strip_meta
@@ -62,6 +63,7 @@ _DELETE_CHUNK_ROWS = 1000
 _PERMANENT_ERROR_TYPES: tuple[type[BaseException], ...] = (
     SchemaProjectionError,
     RoutingError,  # _build_delete_filter — missing key column, config bug
+    UntrustedCatalogError,  # planted SQL in the destination catalog
 )
 
 

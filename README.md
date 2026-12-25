@@ -605,6 +605,20 @@ Viaduck runs as a K8s Deployment (not StatefulSet — no ordinal-based identity 
 
 Long-lived destination connections accrue per-connection native memory that is only reclaimed on close. The poll loop sweeps the destination pool: connections older than `memory.dest_conn_max_age_seconds` (default 600s; 0 disables; values below 60 are rejected) are force-evicted and recreated lazily on their next flush — capped at two evictions per cycle so a mass-expiry event can't storm the destination catalog. A pinned (in-flight) connection is skipped rather than closed mid-apply. Signal: `viaduck_dest_conn_sweeps_total`.
 
+### Untrusted destination catalogs
+
+A destination's DuckLake metadata database is writable by the tenant, and DuckLake executes SQL out of it. Two layers keep that SQL away from the pod and from other tenants:
+
+1. **Before attaching** ([`catalog_guard.py`](viaduck/catalog_guard.py)): the catalog is checked over plain Postgres. If the destination table is a view, or an inlined-data table name is not one DuckLake generates, the destination is refused.
+2. **After attaching** ([`source.py`](viaduck/source.py)): the DuckDB connection is confined to the destination's `data_path` and its configuration locked. Other files, buckets and URLs, attaching other databases, and loading extensions are all denied. S3 credentials move from connection settings, which any SQL can read, into a secret scoped to `data_path`.
+
+This has consequences for configuration:
+
+- A destination `data_path` must be S3 (`s3://`, `s3a://`, `s3n://`) or a local directory.
+- Parquet files registered from outside `data_path` (`ducklake_add_data_files`) can't be read. Appends don't read existing files; upserts, deletes and seed checks do.
+
+DuckDB can't block everything: planted SQL can still open connections to other Postgres servers (`postgres_scan`) and create in-memory secrets. Restrict pod egress with a NetworkPolicy to cover those.
+
 ## Error Handling and Retries
 
 | Operation | Attempts | Backoff | On exhaustion |
@@ -615,7 +629,7 @@ Long-lived destination connections accrue per-connection native memory that is o
 
 Two refinements to the destination-write loop, learned in production against busy shared catalogs:
 
-- **Permanent errors fail fast.** `SchemaProjectionError` and `RoutingError` cannot succeed on retry (they need a config or schema fix), so they skip the retry budget entirely and go straight to the flush-failure path.
+- **Permanent errors fail fast.** `SchemaProjectionError`, `RoutingError` and `UntrustedCatalogError` cannot succeed on retry (they need a config, schema or catalog fix), so they skip the retry budget entirely and go straight to the flush-failure path.
 - **Commit conflicts don't evict the connection.** DuckLake OCC conflicts are a property of the *commit race*, not the connection; recreating the catalog connection per retry is pure overhead (and was the source of a serious native-memory leak). The connection is reused and only genuine connection errors evict.
 - **Below viaduck's loop, DuckLake retries internally.** Viaduck's connection defaults ([`source.py`](viaduck/source.py)) set `ducklake_max_retry_count=20` with a *flat* 25–50ms backoff. The flatness is load-bearing: DuckLake's retry sleep is `wait_ms × random × backoff^attempt` — the attempt index is the exponent, uncapped — so `ducklake_retry_backoff` MUST stay `1.0`; any value >1 compounds over 20 attempts into sleeps measured in minutes-to-hours. The internal retry absorbs mechanical snapshot-id collisions with cheap catalog-SQL retries — no data re-upload. An attempt that reaches viaduck's outer loop therefore represents a real failure, not a lost commit race.
 
@@ -626,6 +640,7 @@ Every error state and how it resolves:
 | Error | Where | Resolution |
 |-------|-------|------------|
 | Flush failure (`errors_total{type="dest_write"}`) | Destination write fails after retries — catalog down, transaction failure, schema mismatch | Automatic: connection evicted, buffer dropped, read position reset to the persisted cursor, range re-read next cycle. `last_error` durable in PG and shown in the UI (`error` status); cleared on the next successful flush |
+| Refused catalog (`UntrustedCatalogError`) | The destination table is a view, or `ducklake_inlined_data_tables` holds a name DuckLake would not generate (see [Untrusted destination catalogs](#untrusted-destination-catalogs)) | Nothing is attached or written, and the flush fails without retrying; the circuit breaker re-tests it. Needs an operator to inspect the destination's catalog: treat it as possible tampering |
 | Cursor persist failure after destination commit | PG outage outlasting the in-process retry | Same path as flush failure; the re-read re-applies idempotently and tombstones heal any phantom (the spec's `FlushCommitNoCursor` window) |
 | Routing error (`errors_total{type="routing"}`) | Key column missing from CDC data (Phase 1) or routing field missing from the source schema | Group processing halts for the cycle, retried every poll. Needs an operator fix (config or source schema); affects all destinations in the read group |
 | Source CDC read failure | Any poll-cycle exception | Poll loop exits, buffered data drains, clean process exit; K8s restarts and resumes from persisted cursors |

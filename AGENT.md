@@ -193,6 +193,7 @@ Always run `just tlc` after spec changes.
 - **Per-destination error isolation**: one broken destination doesn't block others; a failed flush drops only that destination's buffers
 - **Clustered unit reads over the direct-SQL feed**: destinations at (or near) the same read position share one catalog-planned unit read (`poll.read_unit_max_rows`/`_max_span`/`_max_bytes`), masked per destination; clusters read in parallel on the read pool. The feed (viaduck/feed.py — unconditional for append_only) reads the catalog with indexed psycopg SQL + stock parquet scans instead of the extension's changefeed (~2.4s/bind fixed cost → ~ms/unit).
 - **Two-layer write retry**: DuckLake's internal retry (`ducklake_max_retry_count=20`, FLAT 25-50ms backoff — `ducklake_retry_backoff` MUST stay 1.0: DuckLake's sleep is `wait_ms × random × backoff^attempt` with the attempt index as an uncapped exponent, so any backoff >1 compounds over 20 attempts into minutes-to-hours sleeps) absorbs snapshot-id commit collisions with catalog-SQL-only retries; viaduck's outer loop (15 attempts, exp backoff capped 30s, ±50% jitter) handles real failures. OCC conflicts do NOT evict the pooled connection (eviction per retry leaked ~160MB native each). `SchemaProjectionError`/`RoutingError` are permanent and fail fast.
+- **Destination catalogs are untrusted** (`catalog_guard.py` + `source._lock_down`): tenants can write to their DuckLake metadata, and DuckLake executes SQL out of it. Validate over psycopg before ATTACH (refusal = `UntrustedCatalogError`, permanent), then confine and lock the DuckDB connection. The lock must be the LAST thing done to a destination connection: any later `SET`, `LOAD` or external `ATTACH` fails, so new per-connection setup goes before `_lock_down` in `safe_catalog`. Never put destination S3 credentials in `s3_*` settings (readable by any SQL even when locked), and never set `disabled_filesystems = 'LocalFileSystem'` (breaks spilling). Source connections are deliberately not locked.
 - **Schema projection** (`schema_projection.py`): per-destination drops/reorder/safe-casts onto the destination's existing schema; build-time guards refuse key/routing-column mutation and NOT-NULL-violating casts; per-value cast fallback nulls unparseable values and alarms via `projection_cast_null_fallback_total`
 - **Scan-based seeding with REPLACE semantics**: new destinations bulk-load from a filtered source scan; a cursor-0 destination with leftover rows (crashed prior seed) is truncated first (`routing.seed_truncate`, default true). Configurable via `seed_mode` (default: `scan`)
 - **Worker threads are a concurrency knob, not a CPU multiplier**: Arrow's compute pool and DuckDB's threads are process-global underneath every flush worker — see README "Worker-thread sizing"
@@ -211,6 +212,7 @@ Always run `just tlc` after spec changes.
 | `router.py` | Arrow splitting by routing field |
 | `schema_projection.py` | Per-destination projection plans: drops, ordering, safe casts, build-time guards, per-value fallback |
 | `destination.py` | LRU connection pool for destination catalogs, lease pinning |
+| `catalog_guard.py` | Pre-connect validation of tenant-controlled destination catalogs (planted views, poisoned inlined-table names) |
 | `state.py` | Per-destination cursors on plain Postgres (psycopg) |
 | `arrowutil.py` | Shared Arrow kernel helpers (row_indices, full_bool) |
 | `metrics.py` | Prometheus metric definitions (57 metrics) |
@@ -219,8 +221,8 @@ Always run `just tlc` after spec changes.
 
 ## Testing
 
-- Unit tests: `tests/unit/` — mocked pyducklake, fast (901 tests)
-- Integration tests: `tests/integration/` — real pyducklake with local DuckDB; Postgres-backed state tests via testcontainers (144 tests)
+- Unit tests: `tests/unit/` — mocked pyducklake, fast (958 tests)
+- Integration tests: `tests/integration/` — real pyducklake with local DuckDB; Postgres-backed state tests and S3 via testcontainers (160 tests)
 - Performance tests: `tests/perf/` — router, phases, delete filter, end-to-end delivery fanout at 200/500/1000 destinations (11 benchmarks)
 - Soak: manual docker-compose kill sequence (SIGKILL + SIGTERM + convergence diff) — run for delivery-semantics changes
 - Flush-sizing load harness: `just load-up` + `just load-check` (docker-compose.load.yaml: 3K rows/s Zipf-skewed wide-row loadgen with a mid-run thin→hot burst stream, dest-1 catalog Postgres behind toxiproxy so `test/loadcheck.py` can inject a catalog-latency wave; 6 destinations on dest-2 are the uncontended control group). Asserts the adaptive flush controller's behavior locally — head flushes target-triggered at full-size batches (absolute rows/flush band: the crumb-cut detector), contended destinations halve, control doesn't move, the burst tenant migrates interval→target with bounded lag, zero errors, drains clean — instead of learning it from a prod deploy. Reads both target-gauge generations (`_rows` preferred, `_bytes` fallback).

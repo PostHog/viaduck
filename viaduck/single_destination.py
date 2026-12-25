@@ -39,6 +39,7 @@ import pyarrow.compute as pc
 from prometheus_client import Counter, Gauge, Histogram, generate_latest
 
 from viaduck import feed, metrics, source
+from viaduck.catalog_guard import validate_destination_catalog
 from viaduck.config import _to_libpq_conninfo
 from viaduck.logging_config import setup as setup_logging
 from viaduck.scrub import scrub_credentials
@@ -238,9 +239,11 @@ class SingleDestinationViaduck:
 
         # Destination: create-if-missing with the pinned schema, then add
         # any missing pinned columns (additive evolution picked up at boot).
+        # A refusal is fatal here like every boot failure (see boot()).
+        validate_destination_catalog(cfg.dest_pg_uri, cfg.dest_table)
         dprops = source.with_connection_defaults(cfg.s3_properties, name=cfg.dest_catalog)
         self.dst_catalog = source.safe_catalog(
-            cfg.dest_catalog, cfg.dest_pg_uri, data_path=cfg.dest_data_path, properties=dprops
+            cfg.dest_catalog, cfg.dest_pg_uri, data_path=cfg.dest_data_path, properties=dprops, lockdown=True
         )
         if "." in cfg.dest_table:
             self.dst_catalog.create_namespace_if_not_exists(cfg.dest_table.rsplit(".", 1)[0])

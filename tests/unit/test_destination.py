@@ -14,6 +14,14 @@ def setup_module():
     metrics.init("test")
 
 
+@pytest.fixture(autouse=True)
+def _no_catalog_guard_or_lockdown(monkeypatch):
+    """Catalogs here are mocks: there is no Postgres to validate and no DuckDB
+    to lock. test_catalog_guard.py and test_destination_lockdown.py cover both."""
+    monkeypatch.setattr("viaduck.destination.validate_destination_catalog", MagicMock())
+    monkeypatch.setattr("viaduck.source._lock_down", MagicMock())
+
+
 @pytest.fixture()
 def pool():
     config = MagicMock()
