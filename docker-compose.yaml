@@ -2,7 +2,7 @@ services:
   # --- Infrastructure ---
 
   postgres-source:
-    image: postgres:17
+    image: postgres:19
     hostname: postgres-source
     ports:
       - "127.0.0.1:5433:5432"
@@ -19,7 +19,7 @@ services:
       - /var/lib/postgresql/data
 
   postgres-dest-1:
-    image: postgres:17
+    image: postgres:19
     hostname: postgres-dest-1
     environment:
       POSTGRES_USER: ducklake
@@ -34,7 +34,7 @@ services:
       - /var/lib/postgresql/data
 
   postgres-dest-2:
-    image: postgres:17
+    image: postgres:19
     hostname: postgres-dest-2
     environment:
       POSTGRES_USER: ducklake
