@@ -20,7 +20,14 @@ dependencies = [
     # DETACH-before-close fix for hypothesis-2's Leak A (~5.5MB orphaned
     # per conflicted close) — wheel-verified 2026-08-14: Catalog.close()
     # now DETACHes best-effort before conn.close().
-    "pyducklake>=1.0.18",
+    # 1.0.20 (2026-12-14) pins duckdb==1.5.6 (since 1.0.19) and allows
+    # pyarrow<27, which is what lets pyarrow leave the vulnerable 23.x/25.x
+    # line (PYSEC-2026-4322, Brotli OOB write, fixed in 26.0.1).
+    # Capped below 1.0.21: its upsert raises ValueError on duplicate or
+    # NULL join keys. The seed path expects its own RoutingError for
+    # duplicates, and winner selection in apply.py keeps NULL-keyed rows
+    # on purpose, so 1.0.21 needs viaduck changes first.
+    "pyducklake>=1.0.20,<1.0.21",
     # 1.5.2 -> 1.5.5 (2026-07-31): the duckdb-1.5.2 extension channel is
     # frozen at ducklake build 415a9ebd (2026-04-09), whose per-connection
     # stats/schemas caches grow unbounded whenever catalog snapshots
@@ -29,8 +36,13 @@ dependencies = [
     # per snapshot-advancing bind, the 1.5.5-channel build d8a1881e is
     # flat). The Dockerfile asserts the extension build at image build
     # time so channel drift can never be silent again.
-    "duckdb==1.5.5",
-    "pyarrow>=18.0",
+    # 1.5.5 -> 1.5.6 (2026-12-30): forced by pyducklake>=1.0.19's
+    # duckdb==1.5.6 pin. The 1.5.6 channel serves ducklake build ac7595b0,
+    # leak-checked and asserted in the Dockerfile.
+    "duckdb==1.5.6",
+    # Floor at 26.0.1: earlier releases carry PYSEC-2026-4322 (Brotli OOB
+    # write). pyducklake 1.0.20 caps pyarrow below 27.
+    "pyarrow>=26.0.1",
     "prometheus-client>=0.21",
     "pyyaml>=6.0",
     # pyducklake / duckdb invoke pytz at runtime when parsing timestamp
@@ -67,12 +79,12 @@ markers = [
 
 [tool.uv]
 # Supply-chain cooldown (org semgrep rule): resolve nothing published in
-# the last 7 days. duckdb 1.5.5 is 2026-07-22 — outside the window.
+# the last 7 days. duckdb 1.5.6 is 2026-09-28 — outside the window.
 exclude-newer = "7 days"
-# Cooldown carve-out for our own package (jghoman/pyducklake): 1.0.18 was
-# published 2026-08-14T22:50Z and carries the DETACH-before-close Leak A
-# fix (1.0.17 brought the duckdb==1.5.5 pin alignment). Fixed date, not a
+# Cooldown carve-out for our own package (jghoman/pyducklake): 1.0.20 was
+# published 2026-12-14 and allows pyarrow<27 (the pyarrow CVE bump);
+# 1.0.19 brought the duckdb==1.5.6 pin. Fixed date, not a
 # rolling window — future pyducklake releases re-enter the cooldown until
 # this date is bumped alongside an intentional version bump. (Same
 # carve-out pattern as millpond#119.)
-exclude-newer-package = { pyducklake = "2026-08-15T00:00:00Z" }
+exclude-newer-package = { pyducklake = "2026-12-15T00:00:00Z" }
