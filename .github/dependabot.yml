@@ -32,6 +32,16 @@ updates:
     groups:
       docker-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # Dependabot proposes the newest Python image, 3.15. duckdb is pinned
+      # to 1.5.x, which has no cp315 wheel, so that image build fails.
+      # Remove this rule when the duckdb pin has a wheel for the target
+      # Python. The 3.12-slim tag floats, so patch releases still arrive
+      # with each image rebuild.
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
 
   # The images of the local and load-test stacks.
   - package-ecosystem: docker-compose
