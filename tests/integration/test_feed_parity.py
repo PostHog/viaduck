@@ -19,7 +19,7 @@ import psycopg
 import pyarrow as pa
 import pytest
 from pyducklake import Catalog
-from testcontainers.postgres import PostgresContainer
+from testcontainers.community.postgres import PostgresContainer
 
 from viaduck import metrics
 from viaduck.config import RoutingConfig
@@ -179,7 +179,8 @@ class TestMergeStraddle:
     and adjacent ranges must partition its rows without overlap."""
 
     @pytest.fixture(scope="class")
-    def merged(self, catalog):
+    @staticmethod
+    def merged(catalog):
         conn = catalog.connection
         conn.execute("CREATE TABLE lake.main.merged (team_id BIGINT, event VARCHAR, value BIGINT)")
         tbl = catalog.load_table("main.merged")
@@ -227,7 +228,8 @@ class TestInline:
     flush to parquet must not re-deliver them (physical snapshot column)."""
 
     @pytest.fixture(scope="class")
-    def inline_catalog(self, pg_dsn, tmp_path_factory):
+    @staticmethod
+    def inline_catalog(pg_dsn, tmp_path_factory):
         # A PG database hosts ONE ducklake catalog's metadata (public schema);
         # the inline test needs its own database in the same container.
         import psycopg

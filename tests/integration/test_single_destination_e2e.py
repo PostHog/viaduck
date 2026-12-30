@@ -14,7 +14,7 @@ import uuid
 import psycopg
 import pytest
 from pyducklake import Catalog
-from testcontainers.postgres import PostgresContainer
+from testcontainers.community.postgres import PostgresContainer
 
 from viaduck import metrics
 from viaduck.single_destination import FatalSingleDestinationError, SingleDestinationConfig, SingleDestinationViaduck
