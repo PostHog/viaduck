@@ -34,12 +34,12 @@ services:
   # dest-1's PG, proxied. The proxy exists at stack-up (toxiproxy-init);
   # loadcheck.py adds/removes a latency toxic on it at phase boundaries.
   toxiproxy:
-    image: ghcr.io/shopify/toxiproxy:2.12.0
+    image: ghcr.io/shopify/toxiproxy:2.13.0
     ports:
       - "127.0.0.1:8474:8474"
 
   toxiproxy-init:
-    image: curlimages/curl:8.5.0
+    image: curlimages/curl:8.24.0
     depends_on:
       toxiproxy:
         condition: service_started
