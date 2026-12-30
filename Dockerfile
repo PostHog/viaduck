@@ -1,7 +1,7 @@
 # 0.7 -> 0.9: relative exclude-newer ("7 days") needs modern uv;
 # keep in lockstep with the setup-uv pin in .github/workflows/.
-FROM ghcr.io/astral-sh/uv:0.12 AS uv
-FROM python:3.12-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.14 AS uv
+FROM python:3.15-slim AS builder
 
 COPY --from=uv /uv /usr/local/bin/uv
 
@@ -14,7 +14,7 @@ ARG VIADUCK_VERSION=0.0.0.dev0
 ENV SETUPTOOLS_SCM_PRETEND_VERSION=$VIADUCK_VERSION
 RUN uv sync --frozen --no-dev
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/viaduck /app/viaduck
